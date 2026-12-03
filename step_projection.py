@@ -114,7 +114,7 @@ def load_step_mesh(step_file: str, linear_deflection=None, angular_deflection=0.
 
     if linear_deflection is None:
         box = Bnd_Box()
-        BRepBndLib.Add_s(shape, box)
+        _ocp(BRepBndLib, "Add")(shape, box)
         if box.IsVoid():
             raise ValueError(f"STEP file contains no geometry: {step_file}")
         # CornerMin/CornerMax instead of Get(): newer OCCT returns a Limits
@@ -125,12 +125,15 @@ def load_step_mesh(step_file: str, linear_deflection=None, angular_deflection=0.
 
     BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, True)
 
+    to_face = _ocp(TopoDS, "Face")
+    triangulation = _ocp(BRep_Tool, "Triangulation")
+
     verts, tris, offset = [], [], 0
     explorer = TopExp_Explorer(shape, TopAbs_FACE)
     while explorer.More():
-        face = TopoDS.Face_s(explorer.Current())
+        face = to_face(explorer.Current())
         loc = TopLoc_Location()
-        poly = BRep_Tool.Triangulation_s(face, loc)
+        poly = triangulation(face, loc)
         if poly is not None:
             trsf = loc.Transformation()
             for i in range(1, poly.NbNodes() + 1):
@@ -149,6 +152,19 @@ def load_step_mesh(step_file: str, linear_deflection=None, angular_deflection=0.
     if not tris:
         raise ValueError(f"No surface geometry found in STEP file: {step_file}")
     return np.asarray(verts, dtype=np.float64), np.asarray(tris, dtype=np.int64)
+
+
+def _ocp(owner, name):
+    """Look up an OCP static function under either of its binding names.
+
+    OCP binds C++ static methods with an ``_s`` suffix (``TopoDS.Face_s``),
+    but where OCCT turned a class into a namespace (``TopoDS`` in newer
+    versions) it binds plain functions (``TopoDS.Face``).
+    """
+    fn = getattr(owner, name + "_s", None) or getattr(owner, name, None)
+    if fn is None:
+        raise AttributeError(f"{getattr(owner, '__name__', owner)} has neither {name}_s nor {name}")
+    return fn
 
 
 # --------------------------------------------------------------------------- #
