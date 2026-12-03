@@ -18,11 +18,12 @@ centre at integer coordinates. The optical axis crosses the image centre
 ((Nx - 1) / 2, (Ny - 1) / 2).
 
 Projection model:
-  * orthographic (default, ``focal_length=None``): u = cx + X / imgPx and
-    v = cy + Y / imgPx. Each pixel covers imgPx x imgPx of the scene.
-  * perspective pinhole (``focal_length=f``): u = cx + f * X / (Z * imgPx).
-    Here imgPx is the sensor pixel pitch and f the lens focal length, both in
-    model units.
+  * perspective pinhole (default): u = cx + f * X / (Z * imgPx) and
+    v = cy + f * Y / (Z * imgPx), with f = ``focal_length``. Here imgPx is the
+    sensor pixel pitch and f the lens focal length, both in model units.
+  * orthographic (``orthographic=True``): u = cx + X / imgPx and
+    v = cy + Y / imgPx. Each pixel covers imgPx x imgPx of the scene and
+    focal_length is ignored.
 
 Reading STEP files needs the OpenCascade bindings, ``pip install cadquery-ocp``.
 """
@@ -46,8 +47,8 @@ class Projection:
 # --------------------------------------------------------------------------- #
 # Public entry point
 # --------------------------------------------------------------------------- #
-def project_step(step_file, x, y, z, rx, ry, rz, imgPx, Nx, Ny, *,
-                 focal_length=None, degrees=True, near=None,
+def project_step(step_file, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length, *,
+                 orthographic=False, degrees=True, near=None,
                  linear_deflection=None, angular_deflection=0.5) -> Projection:
     """Render the object in ``step_file`` onto an Nx x Ny image.
 
@@ -60,24 +61,27 @@ def project_step(step_file, x, y, z, rx, ry, rz, imgPx, Nx, Ny, *,
     rx, ry, rz : float
         Rotations about the object's local x, y, z axes (intrinsic X-Y'-Z'').
     imgPx : float
-        Pixel size in the image plane, in model units.
+        Pixel size in the image plane (sensor pixel pitch), in model units.
     Nx, Ny : int
         Image width and height in pixels.
-    focal_length : float, optional
-        If given, use a perspective pinhole camera with this focal length.
-        If omitted, use an orthographic projection.
+    focal_length : float
+        Focal length of the pinhole camera, in model units.
+    orthographic : bool
+        Use an orthographic projection instead of perspective. focal_length
+        is then ignored and may be None.
     degrees : bool
         Angles are in degrees (default) or radians.
     near : float, optional
         Near clipping distance for the perspective camera (default 1e-3 * f).
         Geometry closer than this, or behind the camera, is clipped away.
+        Ignored for an orthographic projection.
     linear_deflection, angular_deflection : float
         Tessellation accuracy. The default linear deflection is 0.1% of the
         model's bounding-box diagonal. The angular deflection is in radians.
     """
     vertices, triangles = load_step_mesh(str(step_file), linear_deflection, angular_deflection)
-    return project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny,
-                        focal_length=focal_length, degrees=degrees, near=near)
+    return project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length,
+                        orthographic=orthographic, degrees=degrees, near=near)
 
 
 # --------------------------------------------------------------------------- #
@@ -159,12 +163,13 @@ def rotation_matrix(rx, ry, rz, degrees=True):
     return Rx @ Ry @ Rz
 
 
-def project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, *,
-                 focal_length=None, degrees=True, near=None) -> Projection:
+def project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length, *,
+                 orthographic=False, degrees=True, near=None) -> Projection:
     """Like project_step, but takes an already tessellated mesh."""
     if imgPx <= 0:
         raise ValueError("imgPx must be positive")
-    if focal_length is not None and focal_length <= 0:
+    perspective = not orthographic
+    if perspective and (focal_length is None or focal_length <= 0):
         raise ValueError("focal_length must be positive")
     Nx, Ny = int(Nx), int(Ny)
 
@@ -172,7 +177,6 @@ def project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, *,
     cam = np.asarray(vertices, float) @ R.T + np.array([x, y, z], float)
     tri = cam[np.asarray(triangles)]                    # (T, 3, 3) camera-frame triangles
 
-    perspective = focal_length is not None
     if perspective:
         tri = _clip_near(tri, near if near is not None else 1e-3 * focal_length)
 
@@ -293,11 +297,12 @@ if __name__ == "__main__":
     ap.add_argument("imgPx", type=float)
     ap.add_argument("Nx", type=int)
     ap.add_argument("Ny", type=int)
-    ap.add_argument("--focal-length", type=float, default=None)
+    ap.add_argument("focal_length", type=float)
+    ap.add_argument("--orthographic", action="store_true")
     ap.add_argument("-o", "--output", default="projection.png")
     a = ap.parse_args()
 
     res = project_step(a.step_file, a.x, a.y, a.z, a.rx, a.ry, a.rz, a.imgPx, a.Nx, a.Ny,
-                       focal_length=a.focal_length)
+                       a.focal_length, orthographic=a.orthographic)
     Image.fromarray(res.image).save(a.output)
     print(f"saved {a.output}, object bbox (u_min, v_min, u_max, v_max) = {res.bbox}")

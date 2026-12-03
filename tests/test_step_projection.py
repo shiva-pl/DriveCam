@@ -18,7 +18,7 @@ def cube(size=100.0):
 
 def test_orthographic_square_size_and_centre():
     v, t = cube(100)
-    r = sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, imgPx=1.0, Nx=201, Ny=201)
+    r = sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, imgPx=1.0, Nx=201, Ny=201, focal_length=None, orthographic=True)
     assert r.bbox == (50, 50, 150, 150)
     assert r.mask.sum() == 101 * 101
     assert np.allclose(r.depth[r.mask], 450)          # front face at z = 500 - 50
@@ -26,14 +26,14 @@ def test_orthographic_square_size_and_centre():
 
 def test_orthographic_translation_and_pixel_size():
     v, t = cube(100)
-    r = sp.project_mesh(v, t, 40, -20, 500, 0, 0, 0, imgPx=2.0, Nx=201, Ny=201)
+    r = sp.project_mesh(v, t, 40, -20, 500, 0, 0, 0, imgPx=2.0, Nx=201, Ny=201, focal_length=None, orthographic=True)
     # half-width 50 mm / 2 mm per px = 25 px, centre shifted by (20, -10) px
     assert r.bbox == (100 + 20 - 25, 100 - 10 - 25, 100 + 20 + 25, 100 - 10 + 25)
 
 
 def test_rotation_about_local_z_gives_diamond():
     v, t = cube(100)
-    r = sp.project_mesh(v, t, 0, 0, 500, 0, 0, 45, imgPx=1.0, Nx=301, Ny=301)
+    r = sp.project_mesh(v, t, 0, 0, 500, 0, 0, 45, imgPx=1.0, Nx=301, Ny=301, focal_length=None, orthographic=True)
     half_diag = 50 * np.sqrt(2)
     assert r.bbox == (150 - int(half_diag), 150 - int(half_diag), 150 + int(half_diag), 150 + int(half_diag))
     assert not r.mask[150 - 60, 150 - 60]             # corner region of the old square is empty
@@ -71,7 +71,7 @@ def test_occlusion_nearer_object_wins():
     v, t = cube(100)
     v2 = np.vstack([v, v * 0.2 + [0, 0, -100]])        # small cube in front
     t2 = np.vstack([t, t + len(v)])
-    r = sp.project_mesh(v2, t2, 0, 0, 500, 0, 0, 0, imgPx=1.0, Nx=201, Ny=201)
+    r = sp.project_mesh(v2, t2, 0, 0, 500, 0, 0, 0, imgPx=1.0, Nx=201, Ny=201, focal_length=None, orthographic=True)
     assert np.isclose(r.depth[100, 100], 390)
 
 
@@ -91,12 +91,27 @@ def test_camera_inside_object_is_clipped_not_crashing():
 
 def test_project_step_uses_loaded_mesh(monkeypatch):
     monkeypatch.setattr(sp, "load_step_mesh", lambda *a, **k: cube(100))
-    r = sp.project_step("part.step", 0, 0, 500, 0, 0, 0, 1.0, 201, 201)
+    # perspective by default: front face at Z = 1000, 50 * 10 / (1000 * 0.01) = 50 px
+    r = sp.project_step("part.step", 0, 0, 1050, 0, 0, 0, 0.01, 201, 201, 10.0)
     assert r.bbox == (50, 50, 150, 150)
+    assert np.allclose(r.depth[r.mask], 1000)
     assert r.image.shape == (201, 201) and r.image.dtype == np.uint8
 
 
 def test_bad_pixel_size():
     v, t = cube()
     with pytest.raises(ValueError):
-        sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, imgPx=0, Nx=10, Ny=10)
+        sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, imgPx=0, Nx=10, Ny=10, focal_length=10.0)
+
+
+def test_project_step_orthographic_option(monkeypatch):
+    monkeypatch.setattr(sp, "load_step_mesh", lambda *a, **k: cube(100))
+    r = sp.project_step("part.step", 0, 0, 500, 0, 0, 0, 1.0, 201, 201, None, orthographic=True)
+    assert r.bbox == (50, 50, 150, 150)
+
+
+def test_perspective_requires_focal_length():
+    v, t = cube()
+    for f in (None, 0, -5):
+        with pytest.raises(ValueError):
+            sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, 0.01, 10, 10, f)
