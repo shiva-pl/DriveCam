@@ -115,8 +115,12 @@ def load_step_mesh(step_file: str, linear_deflection=None, angular_deflection=0.
     if linear_deflection is None:
         box = Bnd_Box()
         BRepBndLib.Add_s(shape, box)
-        xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
-        diag = np.linalg.norm([xmax - xmin, ymax - ymin, zmax - zmin])
+        if box.IsVoid():
+            raise ValueError(f"STEP file contains no geometry: {step_file}")
+        # CornerMin/CornerMax instead of Get(): newer OCCT returns a Limits
+        # struct from Get() that the Python bindings cannot convert.
+        pmin, pmax = box.CornerMin(), box.CornerMax()
+        diag = pmin.Distance(pmax)
         linear_deflection = max(diag * 1e-3, 1e-6)
 
     BRepMesh_IncrementalMesh(shape, linear_deflection, False, angular_deflection, True)
