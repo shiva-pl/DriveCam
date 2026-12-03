@@ -1,0 +1,4 @@
+numpy
+cadquery-ocp   # STEP reading/tessellation (OpenCascade)
+pillow         # only for the command-line PNG output
+pytest         # tests
