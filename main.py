@@ -67,7 +67,7 @@ def downscaleImg(In,FPA,dfactor):
 #%%
 ox = 0
 oy = 0
-oz =  500 #m
+oz =  60 #m
 oz *=1e3 #mm
 
 
@@ -84,8 +84,8 @@ orz = 90
 
 wavl = 0.010 # wavelength mm
 pxPsf = wavl/4 #mm
-Nx = 1500
-Ny = 1500
+Nxx = 5000
+Nyy = 5000
 focal_length = 30 #mm
 F = 1.0 # F-number
 
@@ -136,7 +136,7 @@ cam_rot = (0,0,0)
 
 #res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nx, Ny,
 #                       focal_length, linear_deflection=1, orthographic=False)
-res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nx, Ny,
+res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nxx, Nyy,
                        focal_length, linear_deflection=1, orthographic=False)
 
 
@@ -156,8 +156,10 @@ t = 0
 v = 800 #km/h
 v *= 1e6/3600 #mm/s
 
+meter_per_frame = 1e-3* v/fps
 
-cx = 0
+
+cx = 0.1
 cy = 0
 cz = 1 - cy**2 - cx**2
 
@@ -168,7 +170,7 @@ ti0 = time.time()
 f = -1
 for i in range(Nt):
     dx = -vx*dt
-    dy = -vx*dt
+    dy = -vy*dt
     dz = -vz*dt
     
     ox += dx
@@ -178,7 +180,7 @@ for i in range(Nt):
     
     (ox, oy, oz), (orx, ory, orz) = world_to_fpa_pose(obj_pos, (0,0,0), (0,0,0), (0,0,0))
     
-    res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nx, Ny,
+    res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nxx, Nyy,
                            focal_length, orthographic=False)
     ideal = res.image
     
@@ -191,6 +193,13 @@ for i in range(Nt):
     if np.mod(i,480) == 0:
         f += 1
     stack[r,:,f] = img_final[r,:]
+
+fig0,ax0 = plt.subplots(nrows = 1, ncols=2)
+ax0[0].imshow(stack[:,:,0])
+ax0[1].imshow(stack[:,:,4])
+
+
+
    
 #%% Reversed time
         
