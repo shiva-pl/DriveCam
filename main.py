@@ -4,199 +4,89 @@
 Created on Thu Dec  3 19:12:35 2026
 
 @author: hangel
+
+Driving-camera simulation: a STEP object seen by a camera that moves with
+the car, with diffraction blur, pixel sampling and a rolling shutter.
 """
 
-from step_projection import project_step
+import os
+import time
+
 import matplotlib.pyplot as plt
 import numpy as np
 from ThermoFunctions import polyfftPSF2
-from scipy.signal import fftconvolve
-from skimage.transform import downscale_local_mean as ds_lm
-import time
-from scipy.spatial.transform import Rotation as Rot
-import os
 
-SEQ = "XYZ"  # intrinsic: about own x, then new y, then new z
+from camera_sim import RollingShutterCamera, crop_psf, world_to_camera
+from step_projection import load_step_mesh
 
-def world_to_fpa_pose(obj_pos, obj_rot_deg, cam_pos, cam_rot_deg):
-    """
-    Positions and angles are in the external (world) frame.
-    obj_rot_deg: (rx, ry, rz) of the object, intrinsic XYZ, degrees.
-    cam_rot_deg: (rx, ry, rz) of the camera frame (x right, y down, z forward),
-                 same convention, degrees.
-    Returns (x, y, z), (rx, ry, rz) to feed your projection function.
-    """
-    R_o = Rot.from_euler(SEQ, obj_rot_deg, degrees=True)
-    R_c = Rot.from_euler(SEQ, cam_rot_deg, degrees=True)
-
-    xyz = R_c.inv().apply(np.asarray(obj_pos, float) - np.asarray(cam_pos, float))
-    R_rel = R_c.inv() * R_o
-    rxyz = R_rel.as_euler(SEQ, degrees=True)
-    return tuple(xyz), tuple(rxyz)
-
-
-def downscaleImg(In,FPA,dfactor):
-    downscale = ds_lm(In,(dfactor,dfactor))
-    xd = downscale.shape[1] - FPA[1]
-    yd = downscale.shape[0] - FPA[0]
-    
-    
-    if xd > 0: #crop to FPA
-        fx = (downscale.shape[1] - FPA[1])//2
-        downscale = downscale[:,fx:fx + FPA[1]]  
-        
-    elif xd < 0: #pad to FPA
-        fx = -(downscale.shape[1] - FPA[1])//2
-        pleft = fx
-        pright = FPA[1] - downscale.shape[1] - fx
-        downscale = np.pad(downscale,((0,0),(pleft,pright)), 'constant', constant_values=(0, 0))    
-        
-    if yd > 0: # crop to FPA
-        fy = (downscale.shape[0] - FPA[0])//2
-        downscale = downscale[fy:fy + FPA[0],:]
-        
-    elif yd < 0: # pad to FPA
-        fy = -(downscale.shape[0] - FPA[0])//2
-        pupper = fy
-        plower = FPA[0] - downscale.shape[0] - fy
-        downscale = np.pad(downscale,((pupper,plower),(0,0)), 'constant', constant_values=(0, 0))    
-        
-    
-    
-    return downscale
-
-#%%
-ox = 0
-oy = 0
-oz =  60 #m
-oz *=1e3 #mm
-
-
-orx = 0
-ory = 0
-orz = 0
-
-
-"""
-orx = 90
-ory = 0
-orz = 90
-"""
-
-wavl = 0.010 # wavelength mm
-pxPsf = wavl/4 #mm
-
-focal_length = 30 #mm
-F = 1.0 # F-number
-
-
-fps = 30 #Hz
-t_frame = 1/fps
-
-t_max = 5*t_frame #s
-
-
-Nx = 320
-Ny = 240
-pxFPA = 0.012
-FPA = [Ny,Nx]
-ifov = pxFPA/focal_length
-
-
-t_row = t_frame/Ny
-
-Nt = int(t_max/t_row)
-
-dt =  t_max/Nt
-
-
-t = 0
-v_cam = 100 #km/h
-v_cam *= 1e6/3600 #mm/s
-
-
-
-stack = np.zeros((Ny,Nx,Nt))
-current = np.zeros((Ny,Nx))
-
+#%% Scene (world frame, mm and degrees; rotations intrinsic X-Y'-Z'')
 step_fname = os.path.expanduser("~/3DCad/object.step")
 
+obj_pos = np.array([0.0, 0.0, 60e3])        # 60 m ahead
+obj_rot = (0, 0, 0)
+# obj_rot = (90, 0, 90)
 
-#obj_pos = (0,0,1e5)
-#obj_rot = (80,15,90)
+cam_pos0 = np.array([0.0, 0.0, 0.0])        # camera position at t = 0
+cam_rot = (0, 0, 0)                         # camera x right, y down, z forward
 
-#cam_pos = (0,0,-oz)
-#cam_rot = (1,-1,0)
-
-obj_pos = (0,0,oz)
-obj_rot = (0,0,0)
-
-cam_pos = (0,0,0)
-cam_rot = (0,0,0)
-
-
-Nxx = int(Nx*(pxFPA/pxPsf))
-Nyy = int(Ny*(pxFPA/pxPsf))
+v_cam = 100 * 1e6 / 3600                    # 100 km/h in mm/s
+direction = np.array([0.1, 0.0, 0.0])
+direction[2] = np.sqrt(1 - direction[0] ** 2 - direction[1] ** 2)   # unit vector
+cam_vel = v_cam * direction                 # world frame
 
 
-
-(ox, oy, oz), (orx, ory, orz) = world_to_fpa_pose(obj_pos, obj_rot, cam_pos, cam_rot)
-
-
-
-#res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nx, Ny,
-#                       focal_length, linear_deflection=1, orthographic=False)
-res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nxx, Nyy,
-                       focal_length, linear_deflection=1, orthographic=False)
+def pose_at(t):
+    """Object pose in the camera frame at time t (the camera moves, the object is still)."""
+    return world_to_camera(obj_pos, obj_rot, cam_pos0 + cam_vel * t, cam_rot)
 
 
-ideal = res.image
+#%% Optics and sensor
+wavl = 0.010            # wavelength, mm
+F = 1.0                 # F-number
+focal_length = 30       # mm
 
-plt.imshow(ideal)
+Nx, Ny = 320, 240
+pxFPA = 0.012           # mm
+fps = 30                # Hz
+t_readout = 1 / fps     # first-to-last row readout time; 0 = global shutter
+n_frames = 5
 
-PSF = polyfftPSF2(wavl,pxPsf,F,Z=[])[0]
-blurred = fftconvolve(ideal,PSF,mode='same')
-dfactor = round(pxFPA/pxPsf)
-img_final = downscaleImg(blurred,FPA,dfactor)
-plt.imshow(img_final)
-#%%Forward time
+# Fine grid: an integer number of sub-pixels per FPA pixel, no coarser than
+# lambda/4, so the binned image lines up exactly with the FPA pixels.
+dfactor = int(np.ceil(pxFPA / (wavl / 4)))
+pxPsf = pxFPA / dfactor
 
-meter_per_frame = 1e-3* v_cam/fps
+PSF = polyfftPSF2(wavl, pxPsf, F, Z=[])[0]
+# The blur cost grows with the PSF array size. Cropping keeps PSF_ENERGY of
+# the PSF's energy and drops the faint outer halo. Set it to None to use the
+# full PSF.
+PSF_ENERGY = 0.99
+if PSF_ENERGY is not None:
+    PSF = crop_psf(PSF, PSF_ENERGY)
 
+#%% Load the model once (cached), then build the camera
+vertices, triangles = load_step_mesh(step_fname, 1.0)   # linear deflection 1 mm
+print(f"{len(triangles)} triangles, oversample {dfactor}, PSF {PSF.shape}")
 
-cx = 0.1
-cy = 0
-cz = 1 - cy**2 - cx**2
+cam = RollingShutterCamera(vertices, triangles, Nx, Ny, pxFPA, focal_length, PSF, dfactor,
+                           t_readout=t_readout,
+                           rows_per_step=1,       # >1: faster, rows share a render time
+                           blur_per_row=False)    # True: exact per-row blur, ~10x slower
 
-vx = v_cam*cx
-vy = v_cam*cy
-vz = v_cam*cz
-ti0 = time.time()
-f = -1
-for i in range(Nt):
-    dx = -vx*dt
-    dy = -vy*dt
-    dz = -vz*dt
-    
-    ox += dx
-    oy += dy
-    oz += dz
-    obj_pos = (ox,oy,oz)
-    
-    (ox, oy, oz), (orx, ory, orz) = world_to_fpa_pose(obj_pos, (0,0,0), (0,0,0), (0,0,0))
-    
-    res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nxx, Nyy,
-                           focal_length, orthographic=False)
-    ideal = res.image
-    
-    blurred = fftconvolve(ideal,PSF,mode='same')
-    dfactor = round(pxFPA/pxPsf)
-    img_final = downscaleImg(blurred,FPA,dfactor)
-    r = np.mod(i,480)
-    if np.mod(i,480) == 0:
-        f += 1
-    stack[r,:,f] = img_final[r,:]
+#%% Static image at t = 0
+img_static = cam.render(pose_at(0.0))
+plt.figure()
+plt.imshow(img_static)
+plt.title("t = 0, static")
 
-fig0,ax0 = plt.subplots(nrows = 1, ncols=2)
-ax0[0].imshow(stack[:,:,0])
-ax0[1].imshow(stack[:,:,4])
+#%% Rolling-shutter sequence
+t0 = time.time()
+frames = cam.capture_sequence(pose_at, n_frames, fps)   # (n_frames, Ny, Nx)
+print(f"{n_frames} frames in {time.time() - t0:.1f} s")
+
+fig0, ax0 = plt.subplots(nrows=1, ncols=2)
+ax0[0].imshow(frames[0])
+ax0[0].set_title("frame 0")
+ax0[1].imshow(frames[-1])
+ax0[1].set_title(f"frame {n_frames - 1}")
+plt.show()

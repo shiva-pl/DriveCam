@@ -1,4 +1,5 @@
 numpy
 cadquery-ocp   # STEP reading/tessellation (OpenCascade)
-pillow         # only for the command-line PNG output
+matplotlib     # main.py plots
+pillow         # only for the command-line PNG output of step_projection.py
 pytest         # tests

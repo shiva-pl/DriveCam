@@ -48,7 +48,7 @@ class Projection:
 # Public entry point
 # --------------------------------------------------------------------------- #
 def project_step(step_file, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length, *,
-                 orthographic=False, degrees=True, near=None,
+                 orthographic=False, degrees=True, near=None, window=None,
                  linear_deflection=None, angular_deflection=0.5) -> Projection:
     """Render the object in ``step_file`` onto an Nx x Ny image.
 
@@ -75,13 +75,15 @@ def project_step(step_file, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length, *,
         Near clipping distance for the perspective camera (default 1e-3 * f).
         Geometry closer than this, or behind the camera, is clipped away.
         Ignored for an orthographic projection.
+    window : (row_start, row_stop, col_start, col_stop), optional
+        Render only this part of the image (see render_posed).
     linear_deflection, angular_deflection : float
         Tessellation accuracy. The default linear deflection is 0.1% of the
         model's bounding-box diagonal. The angular deflection is in radians.
     """
     vertices, triangles = load_step_mesh(str(step_file), linear_deflection, angular_deflection)
     return project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length,
-                        orthographic=orthographic, degrees=degrees, near=near)
+                        orthographic=orthographic, degrees=degrees, near=near, window=window)
 
 
 # --------------------------------------------------------------------------- #
@@ -184,21 +186,78 @@ def rotation_matrix(rx, ry, rz, degrees=True):
 
 
 def project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_length, *,
-                 orthographic=False, degrees=True, near=None) -> Projection:
+                 orthographic=False, degrees=True, near=None, window=None) -> Projection:
     """Like project_step, but takes an already tessellated mesh."""
+    R = rotation_matrix(rx, ry, rz, degrees)
+    return render_posed(vertices, triangles, R, (x, y, z), imgPx, Nx, Ny, focal_length,
+                        orthographic=orthographic, near=near, window=window)
+
+
+def render_posed(vertices, triangles, R, t, imgPx, Nx, Ny, focal_length, *,
+                 orthographic=False, near=None, window=None) -> Projection:
+    """Render a mesh whose pose is given as p_cam = R @ p_local + t.
+
+    ``window = (row_start, row_stop, col_start, col_stop)`` renders only that
+    part of the Nx x Ny image (default: all of it). It may extend past the
+    image edges, and the returned arrays have the window's shape. Rendering
+    a few rows is much cheaper than a full image: triangles outside the
+    window are discarded before rasterization.
+    """
     if imgPx <= 0:
         raise ValueError("imgPx must be positive")
     perspective = not orthographic
     if perspective and (focal_length is None or focal_length <= 0):
         raise ValueError("focal_length must be positive")
     Nx, Ny = int(Nx), int(Ny)
+    r0, r1, c0, c1 = (0, Ny, 0, Nx) if window is None else (int(w) for w in window)
+    if r1 <= r0 or c1 <= c0:
+        raise ValueError("window must have positive size")
+    cx, cy = (Nx - 1) / 2.0, (Ny - 1) / 2.0
+    near = (near if near is not None else 1e-3 * focal_length) if perspective else None
 
-    R = rotation_matrix(rx, ry, rz, degrees)
-    cam = np.asarray(vertices, float) @ R.T + np.array([x, y, z], float)
-    tri = cam[np.asarray(triangles)]                    # (T, 3, 3) camera-frame triangles
+    tris = np.asarray(triangles)
+    cam = np.asarray(vertices, float) @ np.asarray(R, float).T + np.asarray(t, float)
 
+    # Project vertices once and discard triangles whose screen bounding box
+    # misses the window, before gathering per-triangle data. Rows are tested
+    # first: for a strip window that removes almost every triangle.
+    # (Element-wise min/max over the 3 corners is much faster than
+    # reducing along a length-3 axis.)
     if perspective:
-        tri = _clip_near(tri, near if near is not None else 1e-3 * focal_length)
+        front = cam[:, 2] >= near
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = focal_length / (cam[:, 2] * imgPx)
+        u = np.where(front, cx + cam[:, 0] * s, np.nan)
+        v = np.where(front, cy + cam[:, 1] * s, np.nan)
+    else:
+        u = cx + cam[:, 0] / imgPx
+        v = cy + cam[:, 1] / imgPx
+
+    def in_range(coord, idx, lo, hi):
+        a, b, c = coord[idx[:, 0]], coord[idx[:, 1]], coord[idx[:, 2]]
+        with np.errstate(invalid="ignore"):         # NaN (behind near plane) -> False
+            return ((np.maximum(np.maximum(a, b), c) >= lo - 1e-9)
+                    & (np.minimum(np.minimum(a, b), c) <= hi - 1 + 1e-9))
+
+    cand = np.nonzero(in_range(v, tris, r0, r1))[0]
+    cand = cand[in_range(u, tris[cand], c0, c1)]
+    whole = tris[cand]
+
+    partial = None
+    if perspective and not front.all():
+        f0, f1, f2 = front[tris[:, 0]], front[tris[:, 1]], front[tris[:, 2]]
+        cross = (f0 | f1 | f2) & ~(f0 & f1 & f2)           # crosses the near plane: clip
+        if cross.any():
+            partial = tris[cross]
+
+    tri = cam[whole]                                        # (T, 3, 3) camera frame
+    uv = np.stack([u[whole], v[whole]], axis=-1)            # (T, 3, 2) pixels
+    if partial is not None:
+        clipped = _clip_near(cam[partial], near)
+        s = focal_length / (clipped[..., 2] * imgPx)
+        tri = np.concatenate([tri, clipped])
+        uv = np.concatenate([uv, np.stack([cx + clipped[..., 0] * s,
+                                           cy + clipped[..., 1] * s], axis=-1)])
 
     # Lambertian shading, light shining along the optical axis (so flat faces
     # shade uniformly). abs() makes it independent of triangle winding, so
@@ -207,19 +266,12 @@ def project_mesh(vertices, triangles, x, y, z, rx, ry, rz, imgPx, Nx, Ny, focal_
     n_len = np.linalg.norm(n, axis=1)
     shade = 0.25 + 0.75 * np.abs(n[:, 2]) / np.where(n_len > 0, n_len, 1.0)
 
-    cx, cy = (Nx - 1) / 2.0, (Ny - 1) / 2.0
-    Z = tri[..., 2]
-    scale = (focal_length / (Z * imgPx)) if perspective else (1.0 / imgPx)
-    uv = np.empty(tri.shape[:2] + (2,))
-    uv[..., 0] = cx + tri[..., 0] * scale
-    uv[..., 1] = cy + tri[..., 1] * scale
-
-    image, depth = _rasterize(uv, Z, shade, Nx, Ny, perspective)
+    image, depth = _rasterize(uv, tri[..., 2], shade, (r0, r1, c0, c1), perspective)
     mask = np.isfinite(depth)
     bbox = None
     if mask.any():
         rows, cols = np.nonzero(mask)
-        bbox = (int(cols.min()), int(rows.min()), int(cols.max()), int(rows.max()))
+        bbox = (int(cols.min()) + c0, int(rows.min()) + r0, int(cols.max()) + c0, int(rows.max()) + r0)
     return Projection(image=image, depth=depth, mask=mask, bbox=bbox)
 
 
@@ -257,46 +309,91 @@ def _clip_near(tri, near):
     return np.concatenate(keep, axis=0)
 
 
-def _rasterize(uv, Z, shade, Nx, Ny, perspective):
-    """Z-buffer rasterization of screen-space triangles.
+_BATCH_SIZES = (2, 4, 8, 16, 32)     # triangles up to 32 px across are rasterized in batches
+_BATCH_FRAGMENTS = 1 << 21           # candidate pixels per batch (bounds memory)
+
+
+def _rasterize(uv, Z, shade, window, perspective):
+    """Z-buffer rasterization of screen-space triangles into ``window``.
 
     Perspective depth is interpolated as 1/Z, which is linear in screen space.
+    Small triangles are processed many at a time with numpy; only triangles
+    wider than the largest batch size go through a per-triangle loop.
     """
-    depth = np.full((Ny, Nx), np.inf)
-    image = np.zeros((Ny, Nx), dtype=np.uint8)
+    r0, r1, c0, c1 = window
+    H, W = r1 - r0, c1 - c0
+    depth = np.full((H, W), np.inf)
+    image = np.zeros((H, W), dtype=np.uint8)
+    depth_flat, image_flat = depth.reshape(-1), image.reshape(-1)
 
     lo = np.ceil(uv.min(axis=1) - 1e-9).astype(np.int64)
     hi = np.floor(uv.max(axis=1) + 1e-9).astype(np.int64)
-    lo = np.maximum(lo, 0)
-    hi = np.minimum(hi, [Nx - 1, Ny - 1])
-    visible = np.nonzero(np.all(lo <= hi, axis=1))[0]
+    lo = np.maximum(lo, [c0, r0])
+    hi = np.minimum(hi, [c1 - 1, r1 - 1])
+    x0, y0 = uv[:, 0, 0], uv[:, 0, 1]
+    x1, y1 = uv[:, 1, 0], uv[:, 1, 1]
+    x2, y2 = uv[:, 2, 0], uv[:, 2, 1]
+    area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+    ok = np.all(lo <= hi, axis=1) & (np.abs(area) >= 1e-12)
+    area = np.where(ok, area, 1.0)
 
-    key = 1.0 / Z if perspective else Z
+    # Barycentric weights and the interpolated depth key are linear in the
+    # pixel position: w = A * px + B * py + C.
+    k = 1.0 / Z if perspective else Z
+    A0, B0, C0 = (y1 - y2) / area, (x2 - x1) / area, (x1 * y2 - x2 * y1) / area
+    A1, B1, C1 = (y2 - y0) / area, (x0 - x2) / area, (x2 * y0 - x0 * y2) / area
+    dk0, dk1 = k[:, 0] - k[:, 2], k[:, 1] - k[:, 2]
+    AD, BD, CD = dk0 * A0 + dk1 * A1, dk0 * B0 + dk1 * B1, dk0 * C0 + dk1 * C1 + k[:, 2]
     gray = np.clip(np.round(shade * 255), 1, 255).astype(np.uint8)
+    size = (hi - lo).max(axis=1) + 1
 
-    for i in visible:
-        (x0, y0), (x1, y1), (x2, y2) = uv[i]
-        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
-        if abs(area) < 1e-12:
-            continue
-        u0, v0 = lo[i]
-        u1, v1 = hi[i]
-        px = np.arange(u0, u1 + 1, dtype=np.float64)[None, :]
-        py = np.arange(v0, v1 + 1, dtype=np.float64)[:, None]
-        w0 = ((x1 - px) * (y2 - py) - (x2 - px) * (y1 - py)) / area
-        w1 = ((x2 - px) * (y0 - py) - (x0 - px) * (y2 - py)) / area
-        w2 = 1.0 - w0 - w1
-        inside = (w0 >= -1e-9) & (w1 >= -1e-9) & (w2 >= -1e-9)
-        if not inside.any():
-            continue
-        k0, k1, k2 = key[i]
-        d = w0 * k0 + w1 * k1 + w2 * k2
+    def fragments(i, px, py):
+        """Coverage mask and depth of triangle(s) i at pixel centres (px, py)."""
+        w0 = A0[i] * px + B0[i] * py + C0[i]
+        w1 = A1[i] * px + B1[i] * py + C1[i]
+        inside = (w0 >= -1e-9) & (w1 >= -1e-9) & (w0 + w1 <= 1.0 + 1e-9)
+        d = AD[i] * px + BD[i] * py + CD[i]
         if perspective:
-            d = 1.0 / d
-        zbuf = depth[v0:v1 + 1, u0:u1 + 1]
+            with np.errstate(divide="ignore"):
+                d = 1.0 / d
+        return inside, d
+
+    # Small triangles: B x B candidate pixels each, many triangles per batch.
+    prev = 0
+    for B in _BATCH_SIZES:
+        sel = np.nonzero(ok & (size > prev) & (size <= B))[0]
+        prev = B
+        offs = np.arange(B)
+        step = max(1, _BATCH_FRAGMENTS // (B * B))
+        for s in range(0, len(sel), step):
+            i = sel[s:s + step][:, None, None]                     # (n, 1, 1)
+            px = lo[i, 0] + offs[None, None, :]                    # (n, 1, B)
+            py = lo[i, 1] + offs[None, :, None]                    # (n, B, 1)
+            inside, d = fragments(i, px.astype(float), py.astype(float))
+            inside &= (px <= hi[i, 0]) & (py <= hi[i, 1])
+            tri_i, row, col = np.nonzero(inside)
+            pix = (py[tri_i, row, 0] - r0) * W + (px[tri_i, 0, col] - c0)
+            d, g = d[tri_i, row, col], gray[i[tri_i, 0, 0]]
+            # nearest fragment per pixel, then the depth test against the buffer
+            order = np.lexsort((d, pix))
+            pix, d, g = pix[order], d[order], g[order]
+            first = np.ones(len(pix), bool)
+            first[1:] = pix[1:] != pix[:-1]
+            pix, d, g = pix[first], d[first], g[first]
+            closer = d < depth_flat[pix]
+            depth_flat[pix[closer]] = d[closer]
+            image_flat[pix[closer]] = g[closer]
+
+    # Large triangles: one at a time, writing straight into the buffer.
+    for i in np.nonzero(ok & (size > prev))[0]:
+        (u0, v0), (u1, v1) = lo[i], hi[i]
+        px = np.arange(u0, u1 + 1, dtype=float)[None, :]
+        py = np.arange(v0, v1 + 1, dtype=float)[:, None]
+        inside, d = fragments(i, px, py)
+        zbuf = depth[v0 - r0:v1 - r0 + 1, u0 - c0:u1 - c0 + 1]
         closer = inside & (d < zbuf)
         zbuf[closer] = d[closer]
-        image[v0:v1 + 1, u0:u1 + 1][closer] = gray[i]
+        image[v0 - r0:v1 - r0 + 1, u0 - c0:u1 - c0 + 1][closer] = gray[i]
 
     return image, depth
 
