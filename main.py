@@ -14,6 +14,7 @@ from scipy.signal import fftconvolve
 from skimage.transform import downscale_local_mean as ds_lm
 import time
 from scipy.spatial.transform import Rotation as Rot
+import os
 
 SEQ = "XYZ"  # intrinsic: about own x, then new y, then new z
 
@@ -84,37 +85,41 @@ orz = 90
 
 wavl = 0.010 # wavelength mm
 pxPsf = wavl/4 #mm
-Nxx = 5000
-Nyy = 5000
+
 focal_length = 30 #mm
 F = 1.0 # F-number
 
 
+fps = 30 #Hz
+t_frame = 1/fps
+
+t_max = 5*t_frame #s
 
 
-
-fps = 60 #Hz
-
-t_max = 5/fps #s
-
-
-Nx = 640
-Ny = 480
+Nx = 320
+Ny = 240
 pxFPA = 0.012
 FPA = [Ny,Nx]
 ifov = pxFPA/focal_length
 
-t_frame = 1/fps
+
 t_row = t_frame/Ny
 
 Nt = int(t_max/t_row)
 
 dt =  t_max/Nt
 
+
+t = 0
+v_cam = 100 #km/h
+v_cam *= 1e6/3600 #mm/s
+
+
+
 stack = np.zeros((Ny,Nx,Nt))
 current = np.zeros((Ny,Nx))
 
-step_fname = "/home/hangel/3DCad/object.step"
+step_fname = os.path.expanduser("~/3DCad/object.step")
 
 
 #obj_pos = (0,0,1e5)
@@ -128,6 +133,11 @@ obj_rot = (0,0,0)
 
 cam_pos = (0,0,0)
 cam_rot = (0,0,0)
+
+
+Nxx = int(Nx*(pxFPA/pxPsf))
+Nyy = int(Ny*(pxFPA/pxPsf))
+
 
 
 (ox, oy, oz), (orx, ory, orz) = world_to_fpa_pose(obj_pos, obj_rot, cam_pos, cam_rot)
@@ -151,21 +161,16 @@ img_final = downscaleImg(blurred,FPA,dfactor)
 plt.imshow(img_final)
 #%%Forward time
 
-
-t = 0
-v = 800 #km/h
-v *= 1e6/3600 #mm/s
-
-meter_per_frame = 1e-3* v/fps
+meter_per_frame = 1e-3* v_cam/fps
 
 
 cx = 0.1
 cy = 0
 cz = 1 - cy**2 - cx**2
 
-vx = v*cx
-vy = v*cy
-vz = v*cz
+vx = v_cam*cx
+vy = v_cam*cy
+vz = v_cam*cz
 ti0 = time.time()
 f = -1
 for i in range(Nt):
@@ -184,8 +189,6 @@ for i in range(Nt):
                            focal_length, orthographic=False)
     ideal = res.image
     
-    
-  
     blurred = fftconvolve(ideal,PSF,mode='same')
     dfactor = round(pxFPA/pxPsf)
     img_final = downscaleImg(blurred,FPA,dfactor)
@@ -197,48 +200,3 @@ for i in range(Nt):
 fig0,ax0 = plt.subplots(nrows = 1, ncols=2)
 ax0[0].imshow(stack[:,:,0])
 ax0[1].imshow(stack[:,:,4])
-
-
-
-   
-#%% Reversed time
-        
-
-
-t = 0
-v = 800 #km/h
-v *= 1e6/3600 #mm/s
-
-vx = 0
-vy = 0
-vz = v
-ti0 = time.time()
-
-for i in range(Nt):
-    dx = -vx*dt
-    dy = -vx*dt
-    dz = -vz*dt
-    
-    ox += dx
-    oy += dy
-    oz += dz
-    
-    res = project_step(step_fname, ox, oy, oz, orx, ory, orz, pxPsf, Nx, Ny,
-                           focal_length, orthographic=False)
-    ideal = res.image
-    
-    
-  
-    blurred = fftconvolve(ideal,PSF,mode='same')
-    dfactor = round(pxFPA/pxPsf)
-    img_final = downscaleImg(blurred,FPA,dfactor)
-    
-    if np.mod(i,1000) == 0:
-        ti1 = time.time()
-        print((ti1-ti0)/1000)
-        ti0 = ti1
-    
-    
-    
-    
-    
