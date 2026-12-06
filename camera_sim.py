@@ -144,10 +144,17 @@ class RollingShutterCamera:
         oversample * rows_per_step.
     near : float, optional
         Near clipping distance passed to the renderer.
+    object_radiance, background_radiance : float, optional
+        If object_radiance is given, the object is drawn as a uniform
+        radiance (a Lambertian gray body looks the same from every angle) on a
+        uniform background, and frames come out in those units. If omitted,
+        frames show the renderer's shaded gray image (0-255), for looking at
+        geometry.
     """
 
     def __init__(self, vertices, triangles, Nx, Ny, pixel_pitch, focal_length, psf, oversample, *,
-                 t_readout, rows_per_step=1, exposure=None, blur_per_row=False, near=None):
+                 t_readout, rows_per_step=1, exposure=None, blur_per_row=False, near=None,
+                 object_radiance=None, background_radiance=0.0):
         self.vertices = np.asarray(vertices, float)
         self.triangles = np.asarray(triangles)
         self.Nx, self.Ny = int(Nx), int(Ny)
@@ -163,6 +170,8 @@ class RollingShutterCamera:
         self.rows_per_step = self.Ny if self.t_row == 0 else max(1, int(rows_per_step))
         self.exposure = instantaneous_exposure() if exposure is None else tuple(map(np.asarray, exposure))
         self.blur_per_row = bool(blur_per_row)
+        self.object_radiance = None if object_radiance is None else float(object_radiance)
+        self.background_radiance = float(background_radiance)
 
         self.psf = np.asarray(psf, float)
         kh, kw = self.psf.shape
@@ -180,7 +189,9 @@ class RollingShutterCamera:
         res = render_posed(self.vertices, self.triangles, R, t, self.fine_pitch, self.NX, self.NY,
                            self.focal_length, near=self.near,
                            window=(r0, r1, -self.m_left, self.NX + self.m_right))
-        return res.image.astype(float)
+        if self.object_radiance is None:
+            return res.image.astype(float)
+        return np.where(res.mask, self.object_radiance, self.background_radiance)
 
     def _exposed(self, pose_at, t, r0, r1):
         """Fine-grid rows [r0, r1) as integrated by rows read out at time t."""

@@ -5,8 +5,10 @@ Created on Thu Dec  3 19:12:35 2026
 
 @author: hangel
 
-Driving-camera simulation: a STEP object seen by a camera that moves with
-the car, with diffraction blur, pixel sampling and a rolling shutter.
+Driving-camera simulation: a gray-body STEP object and a camera, each moving
+along its own trajectory. The camera looks along its direction of travel. The
+images include diffraction blur, pixel sampling, a rolling shutter and sensor
+noise.
 """
 
 import os
@@ -16,32 +18,73 @@ import matplotlib.pyplot as plt
 import numpy as np
 from ThermoFunctions import polyfftPSF2
 
-from camera_sim import RollingShutterCamera, crop_psf, world_to_camera
+from camera_sim import RollingShutterCamera, crop_psf
+from radiometry import band_radiance, gray_body_radiance
+from scene import Scene, path
+from sensor import BolometerSensor
 from step_projection import load_step_mesh
 
-#%% Scene (world frame, mm and degrees; rotations intrinsic X-Y'-Z'')
+#%% Trajectories (world frame: x right, y down, z forward; mm, s)
 step_fname = os.path.expanduser("~/3DCad/object.step")
 
-obj_pos = np.array([0.0, 0.0, 60e3])        # 60 m ahead
-obj_rot = (0, 0, 0)
-# obj_rot = (90, 0, 90)
-
-cam_pos0 = np.array([0.0, 0.0, 0.0])        # camera position at t = 0
-cam_rot = (0, 0, 0)                         # camera x right, y down, z forward
-
-v_cam = 100 * 1e6 / 3600                    # 100 km/h in mm/s
-direction = np.array([0.1, 0.0, 0.0])
-direction[2] = np.sqrt(1 - direction[0] ** 2 - direction[1] ** 2)   # unit vector
-cam_vel = v_cam * direction                 # world frame
+v_cam = 100 * 1e6 / 3600        # 100 km/h in mm/s
+v_obj = 80 * 1e6 / 3600         # object (car ahead) at 80 km/h
+gap0 = 60e3                     # 60 m ahead at t = 0
+R_road = 1000e3                 # road bends right with a 1 km radius
 
 
-def pose_at(t):
-    """Object pose in the camera frame at time t (the camera moves, the object is still)."""
-    return world_to_camera(obj_pos, obj_rot, cam_pos0 + cam_vel * t, cam_rot)
+def s_cam(t):                   # distance travelled along the road
+    return v_cam * t
 
+
+def s_obj(t):
+    return gap0 + v_obj * t
+
+
+def xc(t):
+    return R_road * (1 - np.cos(s_cam(t) / R_road))
+
+
+def yc(t):
+    return 0.0
+
+
+def zc(t):
+    return R_road * np.sin(s_cam(t) / R_road)
+
+
+def xo(t):
+    return R_road * (1 - np.cos(s_obj(t) / R_road))
+
+
+def yo(t):
+    return 0.0
+
+
+def zo(t):
+    return R_road * np.sin(s_obj(t) / R_road)
+
+
+def obj_rot(t):                 # the car's heading follows the road (yaw about world y)
+    return (0.0, np.degrees(s_obj(t) / R_road), 0.0)
+
+
+# The camera's optical axis is the tangent of (xc, yc, zc). mount_rot_deg adds
+# a fixed offset, e.g. (-2, 0, 0) pitches it 2 degrees down.
+scene = Scene(path(xo, yo, zo), path(xc, yc, zc), obj_rot, mount_rot_deg=(0, 0, 0))
+
+#%% Radiometry: gray body, in-band radiance (8-14 um LWIR)
+lam_min, lam_max = 8.0, 14.0    # um
+T_obj, emissivity = 305.0, 0.9  # object temperature (K) and emissivity
+T_bg = 280.0                    # background seen around the object (K)
+T_surround = 285.0              # surroundings reflected by the object (K)
+
+L_obj = gray_body_radiance(T_obj, emissivity, lam_min, lam_max, T_surround)
+L_bg = band_radiance(T_bg, lam_min, lam_max)
+print(f"in-band radiance: object {L_obj:.2f}, background {L_bg:.2f} W/m^2/sr")
 
 #%% Optics and sensor
-wavl = 0.010            # wavelength, mm
+wavl = 0.010            # PSF wavelength, mm (one wavelength stands in for the band)
 F = 1.0                 # F-number
 focal_length = 30       # mm
 
@@ -57,12 +100,15 @@ dfactor = int(np.ceil(pxFPA / (wavl / 4)))
 pxPsf = pxFPA / dfactor
 
 PSF = polyfftPSF2(wavl, pxPsf, F, Z=[])[0]
-# The blur cost grows with the PSF array size. Cropping keeps PSF_ENERGY of
-# the PSF's energy and drops the faint outer halo. Set it to None to use the
-# full PSF.
-PSF_ENERGY = 0.99
-if PSF_ENERGY is not None:
-    PSF = crop_psf(PSF, PSF_ENERGY)
+PSF = crop_psf(PSF, 0.99)       # drop the faint outer halo: much faster blur
+PSF = PSF / PSF.sum()           # unit sum: a uniform scene keeps its radiance
+
+sensor = BolometerSensor((Ny, Nx), lam_min, lam_max,
+                         netd=0.05,         # K, temporal noise
+                         fpn_offset=0.02,   # K, residual pixel offsets after NUC
+                         fpn_column=0.01,   # K, column stripes
+                         fpn_gain=0.002,    # relative gain error, grows away from T_ref
+                         T_ref=300.0, adc_bits=14, T_span=(250.0, 400.0), seed=0)
 
 #%% Load the model once (cached), then build the camera
 vertices, triangles = load_step_mesh(step_fname, 1.0)   # linear deflection 1 mm
@@ -71,22 +117,20 @@ print(f"{len(triangles)} triangles, oversample {dfactor}, PSF {PSF.shape}")
 cam = RollingShutterCamera(vertices, triangles, Nx, Ny, pxFPA, focal_length, PSF, dfactor,
                            t_readout=t_readout,
                            rows_per_step=1,       # >1: faster, rows share a render time
-                           blur_per_row=False)    # True: exact per-row blur, ~10x slower
+                           blur_per_row=False,    # True: exact per-row blur, ~10x slower
+                           # exposure=bolometer_exposure(tau=0.010),  # thermal lag; ~16x slower
+                           object_radiance=L_obj, background_radiance=L_bg)
 
-#%% Static image at t = 0
-img_static = cam.render(pose_at(0.0))
-plt.figure()
-plt.imshow(img_static)
-plt.title("t = 0, static")
-
-#%% Rolling-shutter sequence
+#%% Rolling-shutter sequence: scene radiance -> sensor counts
 t0 = time.time()
-frames = cam.capture_sequence(pose_at, n_frames, fps)   # (n_frames, Ny, Nx)
+radiance = cam.capture_sequence(scene, n_frames, fps)   # (n_frames, Ny, Nx), W/m^2/sr
+counts = sensor(radiance)                               # uint16 digital numbers
+T_apparent = sensor.dn_to_temperature(counts)           # K, for display
 print(f"{n_frames} frames in {time.time() - t0:.1f} s")
 
 fig0, ax0 = plt.subplots(nrows=1, ncols=2)
-ax0[0].imshow(frames[0])
-ax0[0].set_title("frame 0")
-ax0[1].imshow(frames[-1])
-ax0[1].set_title(f"frame {n_frames - 1}")
+for ax, k in zip(ax0, (0, n_frames - 1)):
+    im = ax.imshow(T_apparent[k], cmap="inferno")
+    ax.set_title(f"frame {k}, apparent T (K)")
+    fig0.colorbar(im, ax=ax, fraction=0.035)
 plt.show()
