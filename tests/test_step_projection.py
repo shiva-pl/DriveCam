@@ -115,3 +115,14 @@ def test_perspective_requires_focal_length():
     for f in (None, 0, -5):
         with pytest.raises(ValueError):
             sp.project_mesh(v, t, 0, 0, 500, 0, 0, 0, 0.01, 10, 10, f)
+
+
+def test_ocp_lookup_handles_both_binding_styles():
+    import types
+    old_style = types.SimpleNamespace(Face_s=lambda s: ("old", s))   # class with static method
+    new_style = types.ModuleType("TopoDS")                           # namespace bound as submodule
+    new_style.Face = lambda s: ("new", s)
+    assert sp._ocp(old_style, "Face")(1) == ("old", 1)
+    assert sp._ocp(new_style, "Face")(1) == ("new", 1)
+    with pytest.raises(AttributeError):
+        sp._ocp(new_style, "Edge")
