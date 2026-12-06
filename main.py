@@ -19,7 +19,7 @@ import numpy as np
 from ThermoFunctions import polyfftPSF2
 
 from camera_sim import RollingShutterCamera, crop_psf
-from radiometry import band_radiance, gray_body_radiance
+from radiometry import Atmosphere, band_radiance, gray_body_radiance
 from scene import Scene, path
 from sensor import BolometerSensor
 from step_projection import load_step_mesh
@@ -79,9 +79,17 @@ T_obj, emissivity = 305.0, 0.9  # object temperature (K) and emissivity
 T_bg = 280.0                    # background seen around the object (K)
 T_surround = 285.0              # surroundings reflected by the object (K)
 
+# Atmosphere: Beer-Lambert with a band-averaged extinction coefficient, plus
+# path radiance from air at T_air. The object is attenuated per pixel along
+# its line of sight. The uniform background is attenuated once, at bg_range.
+atmosphere = Atmosphere(extinction_per_km=0.2, T_air=288.0, lam_min=lam_min, lam_max=lam_max)
+bg_range = 300e3                # mm, distance to the background
+
 L_obj = gray_body_radiance(T_obj, emissivity, lam_min, lam_max, T_surround)
-L_bg = band_radiance(T_bg, lam_min, lam_max)
-print(f"in-band radiance: object {L_obj:.2f}, background {L_bg:.2f} W/m^2/sr")
+L_bg = atmosphere.apparent(band_radiance(T_bg, lam_min, lam_max), bg_range)
+print(f"in-band radiance: object {L_obj:.2f} (at the object), "
+      f"background {L_bg:.2f} (at the camera) W/m^2/sr; "
+      f"transmission at {gap0 / 1e3:.0f} m: {atmosphere.transmission(gap0):.3f}")
 
 #%% Optics and sensor
 wavl = 0.010            # PSF wavelength, mm (one wavelength stands in for the band)
@@ -119,7 +127,8 @@ cam = RollingShutterCamera(vertices, triangles, Nx, Ny, pxFPA, focal_length, PSF
                            rows_per_step=1,       # >1: faster, rows share a render time
                            blur_per_row=False,    # True: exact per-row blur, ~10x slower
                            # exposure=bolometer_exposure(tau=0.010),  # thermal lag; ~16x slower
-                           object_radiance=L_obj, background_radiance=L_bg)
+                           object_radiance=L_obj, background_radiance=L_bg,
+                           atmosphere=atmosphere)        # None: no attenuation
 
 #%% Rolling-shutter sequence: scene radiance -> sensor counts
 t0 = time.time()

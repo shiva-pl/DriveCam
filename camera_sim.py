@@ -149,12 +149,17 @@ class RollingShutterCamera:
         radiance (a Lambertian gray body looks the same from every angle) on a
         uniform background, and frames come out in those units. If omitted,
         frames show the renderer's shaded gray image (0-255), for looking at
-        geometry.
+        geometry. background_radiance is taken as already seen at the camera:
+        it is not attenuated.
+    atmosphere : radiometry.Atmosphere, optional
+        Attenuates the object's radiance and adds path radiance, per fine
+        pixel, using the range along that pixel's line of sight. Needs
+        object_radiance.
     """
 
     def __init__(self, vertices, triangles, Nx, Ny, pixel_pitch, focal_length, psf, oversample, *,
                  t_readout, rows_per_step=1, exposure=None, blur_per_row=False, near=None,
-                 object_radiance=None, background_radiance=0.0):
+                 object_radiance=None, background_radiance=0.0, atmosphere=None):
         self.vertices = np.asarray(vertices, float)
         self.triangles = np.asarray(triangles)
         self.Nx, self.Ny = int(Nx), int(Ny)
@@ -172,6 +177,9 @@ class RollingShutterCamera:
         self.blur_per_row = bool(blur_per_row)
         self.object_radiance = None if object_radiance is None else float(object_radiance)
         self.background_radiance = float(background_radiance)
+        if atmosphere is not None and object_radiance is None:
+            raise ValueError("atmosphere needs object_radiance")
+        self.atmosphere = atmosphere
 
         self.psf = np.asarray(psf, float)
         kh, kw = self.psf.shape
@@ -191,7 +199,18 @@ class RollingShutterCamera:
                            window=(r0, r1, -self.m_left, self.NX + self.m_right))
         if self.object_radiance is None:
             return res.image.astype(float)
-        return np.where(res.mask, self.object_radiance, self.background_radiance)
+        L_obj = self.object_radiance
+        if self.atmosphere is not None:
+            rng = np.where(res.mask, res.depth, 0.0) * self._ray_scale(r0, r1)
+            L_obj = self.atmosphere.apparent(L_obj, rng)
+        return np.where(res.mask, L_obj, self.background_radiance)
+
+    def _ray_scale(self, r0, r1):
+        """Range / depth along each fine pixel's line of sight (window rows r0:r1)."""
+        k = self.fine_pitch / self.focal_length
+        u = (np.arange(-self.m_left, self.NX + self.m_right) - (self.NX - 1) / 2) * k
+        v = (np.arange(r0, r1) - (self.NY - 1) / 2) * k
+        return np.sqrt(1.0 + u[None, :] ** 2 + v[:, None] ** 2)
 
     def _exposed(self, pose_at, t, r0, r1):
         """Fine-grid rows [r0, r1) as integrated by rows read out at time t."""

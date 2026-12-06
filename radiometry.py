@@ -59,3 +59,36 @@ def apparent_temperature(L, lam_min, lam_max, T_range=(150.0, 800.0), n=4096):
     """Blackbody temperature whose in-band radiance equals L (inverse of band_radiance)."""
     T = np.linspace(*T_range, n)
     return np.interp(L, band_radiance(T, lam_min, lam_max), T, left=np.nan, right=np.nan)
+
+
+class Atmosphere:
+    """Homogeneous atmosphere with one band-averaged extinction coefficient.
+
+    Beer-Lambert transmission tau(r) = exp(-extinction * r). Along the path
+    the air (gray, at T_air) emits what it absorbs, so a target of radiance L
+    at range r appears as
+
+        L_apparent = tau(r) * L + (1 - tau(r)) * L_bb(T_air)
+
+    extinction_per_km : float
+        Band-averaged extinction coefficient, 1/km. In 8-14 um, clear air is
+        roughly 0.05-0.3 /km depending on humidity. Haze and fog are far higher.
+    units_per_km : float
+        Model length units per km (1e6 for mm), for ranges passed in.
+    """
+
+    def __init__(self, extinction_per_km, T_air, lam_min, lam_max, units_per_km=1e6):
+        self.extinction = extinction_per_km / units_per_km     # per model unit
+        self.T_air = T_air
+        self.L_air = float(band_radiance(T_air, lam_min, lam_max))
+
+    def transmission(self, r):
+        return np.exp(-self.extinction * np.asarray(r, float))
+
+    def path_radiance(self, r):
+        return (1.0 - self.transmission(r)) * self.L_air
+
+    def apparent(self, L, r):
+        """Radiance at the camera of a target with radiance L at range r."""
+        tau = self.transmission(r)
+        return tau * L + (1.0 - tau) * self.L_air

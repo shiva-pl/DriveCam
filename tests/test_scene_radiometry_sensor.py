@@ -152,3 +152,45 @@ def test_camera_radiance_mode():
     # the empty scene is flat background, also at the image edges
     empty = Scene((0, 0, -20e3), (0, 0, 0.0))
     assert np.allclose(cam.capture(empty), L_bg)
+
+
+# --------------------------------------------------------------------------- #
+# Atmosphere
+# --------------------------------------------------------------------------- #
+def test_atmosphere_limits():
+    atm = rad.Atmosphere(0.2, 290.0, 8, 14)
+    L = rad.band_radiance(310, 8, 14)
+    assert atm.transmission(0) == 1.0
+    assert atm.transmission(1e6) == pytest.approx(np.exp(-0.2))        # 1 km in mm
+    assert atm.apparent(L, 0.0) == pytest.approx(L)
+    assert atm.apparent(L, 1e12) == pytest.approx(atm.L_air)           # opaque: air only
+    assert atm.apparent(atm.L_air, 5e5) == pytest.approx(atm.L_air)    # target at air temperature vanishes
+    assert atm.path_radiance(5e5) == pytest.approx(atm.apparent(L, 5e5) - atm.transmission(5e5) * L)
+
+
+def test_camera_applies_atmosphere_along_line_of_sight():
+    L_obj, L_bg = rad.band_radiance(310, 8, 14), rad.band_radiance(280, 8, 14)
+    atm = rad.Atmosphere(50.0, 290.0, 8, 14)                           # thick fog: tau ~ 0.37 at 20 m
+    cam = cs.RollingShutterCamera(*box_mesh(150, 150, 100), NX, NY, PITCH, F, gaussian_psf(1.5, 5), D,
+                                  t_readout=0.0, object_radiance=L_obj, background_radiance=L_bg,
+                                  atmosphere=atm)
+    fr = cam.capture(Scene((0, 0, 20e3), (0, 0, 0.0)))
+    front = 20e3 - 50                                                  # front face range on axis
+    assert fr[NY // 2, NX // 2] == pytest.approx(atm.apparent(L_obj, front), rel=1e-6)
+    assert fr[0, 0] == pytest.approx(L_bg)                             # background is not attenuated
+
+
+def test_ray_scale_is_slant_range_over_depth():
+    cam = cs.RollingShutterCamera(*cube(), NX, NY, PITCH, F, gaussian_psf(1.5, 5), D, t_readout=0.0,
+                                  object_radiance=1.0)
+    s = cam._ray_scale(0, cam.NY)
+    r, c = 3, 7                                    # fine pixel (row 3, window column 7)
+    x = (c - cam.m_left - (cam.NX - 1) / 2) * cam.fine_pitch
+    y = (r - (cam.NY - 1) / 2) * cam.fine_pitch
+    assert s[r, c] == pytest.approx(np.linalg.norm([x, y, F]) / F)
+
+
+def test_atmosphere_requires_radiance_mode():
+    with pytest.raises(ValueError):
+        cs.RollingShutterCamera(*cube(), NX, NY, PITCH, F, np.ones((1, 1)), 1, t_readout=0.0,
+                                atmosphere=rad.Atmosphere(0.1, 290, 8, 14))
